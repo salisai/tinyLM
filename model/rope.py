@@ -21,6 +21,7 @@ embedding layer. That's what makes it "relative" rather than "absolute."
 
 import torch
 import torch.nn as nn
+import math 
 
 
 class RotaryEmbedding(nn.Module):
@@ -29,27 +30,57 @@ class RotaryEmbedding(nn.Module):
     position up to some maximum sequence length, for a given head_dim.
     """
 
-    def __init__(self, head_dim: int, max_seq_len: int = 2048, base: float = 10000.0):
+    def __init__(self, head_dim: int, max_seq_len: int = 2048, base: float = 10000.0, scale: float = 1.0):
         """
         Args:
             head_dim: dimension of EACH attention head (NOT d_model).
                       Must be even, since we rotate pairs of dimensions.
             max_seq_len: longest sequence length we precompute angles for.
-            base: controls the range of rotation frequencies. 10000 is
-                  the standard value used in the original RoPE paper
-                  and essentially every model since (LLaMA, GPT-J, etc).
+            base: controls the range of rotation frequencies. 
+            scale: yarn expansion scale factor. 1.0 means no scaling. 4.0 stretch context by 4x. 
         """
 
         super().__init__()
         assert head_dim % 2 == 0, "head_dim must be even: RoPE rotates pairs of dimensions"
 
         self.head_dim = head_dim
+        self.base = base 
+        self.scale = scale 
+
+        self.original_max_position_embeddings = max_seq_len
+        self.beta_fast = 32.0 
+        self.beta_slow = 1.0
+
         # Formula: theta_k = base^(-2k/head_dim) for k = 0, 1, ..., head_dim/2 - 1
         inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
 
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._build_cache(max_seq_len)
+        if scale > 1.0: 
+            inv_freq = self._apply_yarn_scaling(inv_freq)
 
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._build_cache(max_seq_len * int(scale))
+
+    def _apply_yarn_scaling(self, inv_freq: torch.Tensor) -> torch.Tensor:
+        """calculate specific targeted interpolation values accross RoPE dimensions"""
+        wavelength = 2 * math.pi / inv_freq 
+
+        low_bound = self.original_max_position_embeddings / self.beta_fast
+        high_bound = self.original_max_position_embeddings / self.beta_slow
+
+        yarn_inv_freq = []
+        for wl in wavelength: 
+            if wl < low_bound: 
+                yarn_inv_freq.append(2 * math.pi / wl)
+
+            elif wl > high_bound: 
+                yarn_inv_freq.append(2 * math.pi / (wl * self.scale))
+
+            else: 
+                ratio = (self.original_max_position_embeddings / wl - self.beta_slow) / (self.beta_fast - self.beta_slow)
+                interpolated_wl = wl * ((1 - ratio) * self.scale + ratio * 1.0)
+                yarn_inv_freq.append(2 * math.pi / interpolated_wl)
+
+        return torch.tensor(yarn_inv_freq, dtype=torch.float32)
 
     def _build_cache(self, seq_len: int):
         positions = torch.arange(seq_len).float()  # shape: (seq_len,)
@@ -57,10 +88,18 @@ class RotaryEmbedding(nn.Module):
         # shape: (seq_len, head_dim/2)
         angles = torch.outer(positions, self.inv_freq)
 
+        cos_cache = angles.cos()
+        sin_cache = angles.sin()
+
+        if self.scale > 1.0: 
+            mscale = 0.1 * math.log(self.scale) + 1.0 
+            cos_cache = cos_cache * mscale 
+            sin_cache = sin_cache * mscale 
+
         # Precompute cos and sin of every angle. These are what actually
         # get used to rotate query/key vectors.
-        self.register_buffer("cos_cache", angles.cos(), persistent=False)
-        self.register_buffer("sin_cache", angles.sin(), persistent=False)
+        self.register_buffer("cos_cache", cos_cache, persistent=False)
+        self.register_buffer("sin_cache", sin_cache, persistent=False)
 
 
     def forward(self, seq_len: int):

@@ -26,8 +26,10 @@ class GroupedQueryAttention(nn.Module):
         n_kv_heads: int,
         layer_id: int, 
         window_size: int = 512, 
+        swa_global_every: int = 4,
         max_seq_len: int = 2048,
         rope_base: float = 10000.0,
+        rope_scale: float = 1.0,
     ):
         """
         Args:
@@ -35,8 +37,13 @@ class GroupedQueryAttention(nn.Module):
             n_heads:     number of QUERY heads
             n_kv_heads:  each group has n_heads/n_kv_heads
                          query heads sharing one kv head.
+            layer_id:    the sequential index of this transformer block layer. 
+            window_size: how many historical tokens a local layer remember
+            swa_global_every: every N-th layer is full/global attention,
+                         the rest are windowed (1:N hybrid, 0 = all global)
             max_seq_len: longest sequence RoPE will precompute angles for
             rope_base:   RoPE frequency base (10000 is standard)
+            rope_scale:  YaRN context expansion factor (1.0 = off)
         """
 
         super().__init__()
@@ -48,7 +55,7 @@ class GroupedQueryAttention(nn.Module):
         self.head_dim = d_model // n_heads
         self.n_rep = n_heads // n_kv_heads # number of query heads that will share a single KV head
         self.window_size = window_size 
-        self.is_window = (layer_id % 4 != 0)
+        self.is_window = swa_global_every > 1 and (layer_id % swa_global_every != 0)
 
 
         self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
@@ -57,7 +64,7 @@ class GroupedQueryAttention(nn.Module):
 
         self.o_proj = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
 
-        self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base)
+        self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base, scale=rope_scale)
 
     def forward(self, x: torch.Tensor, causal_mask: bool = True) -> torch.Tensor:
         """

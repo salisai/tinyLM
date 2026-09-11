@@ -20,7 +20,10 @@ class miniSLM(nn.Module):
         n_kv_heads: int = 2,
         d_ff: int | None = None,
         max_seq_len: int = 512,
+        window_size: int = 512,
+        swa_global_every: int = 4,
         rope_base: float = 10000.0,
+        rope_scale: float = 1.0,
         norm_eps: float = 1e-6,
     ):
         """
@@ -32,7 +35,11 @@ class miniSLM(nn.Module):
             n_kv_heads:  number of key/value attention heads (GQA, per block)
             d_ff:        FFN hidden dim (None = auto 8/3 ratio)
             max_seq_len: longest sequence length you'll ever train/infer on
+            window_size: sliding-window size for local attention layers
+            swa_global_every: every N-th layer is full/global attention,
+                         the rest are windowed (1:N hybrid, 0 = all global)
             rope_base:   RoPE frequency base
+            rope_scale:  YaRN context expansion factor (1.0 = off)
             norm_eps:    RMSNorm epsilon
         """
         super().__init__()
@@ -48,12 +55,16 @@ class miniSLM(nn.Module):
                 d_model=d_model,
                 n_heads=n_heads,
                 n_kv_heads=n_kv_heads,
+                layer_id=layer_id,
+                window_size=window_size,
+                swa_global_every=swa_global_every,
                 max_seq_len=max_seq_len,
                 d_ff=d_ff,
                 rope_base=rope_base,
+                rope_scale=rope_scale,
                 norm_eps=norm_eps,
             )
-            for _ in range(n_layers)
+            for layer_id in range(n_layers)
         ])
 
         self.final_norm = RMSNorm(d_model, eps=norm_eps)

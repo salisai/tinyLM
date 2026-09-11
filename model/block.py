@@ -29,9 +29,13 @@ class TransformerBlock(nn.Module):
         d_model: int,
         n_heads: int,
         n_kv_heads: int,
+        layer_id: int, 
+        window_size: int = 512, 
+        swa_global_every: int = 4,
         max_seq_len: int = 2048,
         d_ff: int | None = None,
         rope_base: float = 10000.0,
+        rope_scale: float = 1.0,
         norm_eps: float = 1e-6,
     ):
         """
@@ -39,14 +43,20 @@ class TransformerBlock(nn.Module):
             d_model:     model dimension
             n_heads:     number of query attention heads
             n_kv_heads:  number of key/value attention heads (GQA)
-            max_seq_len: longest sequence RoPE will precompute for
+            layer_id:    the zero-indexed layer depth number of this block 
+            window_size: token history length like how much to cover 
+            swa_global_every: every N-th layer is full/global attention,
+                         the rest are windowed (1:N hybrid, 0 = all global)
+            max_seq_len: longest sequence length RoPE will precompute for
             d_ff:        FFN hidden dimension (None = auto 8/3 ratio)
             rope_base:   RoPE frequency base
+            rope_scale:  YaRN context expansion factor (1.0 = off)
             norm_eps:    epsilon for RMSNorm numerical stability
         returns: 
             shape (batch, seq_len, d_model) same shape as input
         """
         super().__init__()
+        self.layer_id = layer_id 
 
         self.attn_norm = RMSNorm(d_model, eps=norm_eps)
         
@@ -54,8 +64,12 @@ class TransformerBlock(nn.Module):
             d_model=d_model,
             n_heads=n_heads,
             n_kv_heads=n_kv_heads,
+            layer_id=layer_id,
+            window_size=window_size, 
+            swa_global_every=swa_global_every,
             max_seq_len=max_seq_len,
             rope_base=rope_base,
+            rope_scale=rope_scale,
         )
 
         self.ffn_norm = RMSNorm(d_model, eps=norm_eps)
@@ -69,7 +83,6 @@ class TransformerBlock(nn.Module):
         Returns:
             shape (batch, seq_len, d_model) — same shape as input
         """
-
         x = x + self.attention(self.attn_norm(x))
         x = x + self.ffn(self.ffn_norm(x))
 
