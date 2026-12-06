@@ -1,158 +1,179 @@
-# mini-SLM
+# tinyLM 
 
-A from-scratch **~15.6M parameter decoder-only language model** in pure PyTorch. No `transformers` — every piece (RMSNorm, RoPE, GQA, SwiGLU, hybrid sliding-window attention, training loop) is implemented and documented in `model/`.
+A **15.6M-parameter decoder-only language model written from scratch in PyTorch**. No `transformers` library: every component (RMSNorm, RoPE with YaRN, grouped-query attention, hybrid sliding-window attention, SwiGLU, tied embeddings, the training loop and the sampler) is a short, readable file in `model/`.
 
-It is pretrained on the [salisai/slm-pretrain-corpus](https://huggingface.co/datasets/salisai/slm-pretrain-corpus) — 1.13M documents / ~1.28B tokens of web, textbooks, code, math, and instruction data.
+It was trained on **1.31B tokens** of [salisai/slm-pretrain-corpus](https://huggingface.co/datasets/salisai/slm-pretrain-corpus) in **1.37 hours on one NVIDIA A10G** (Modal). It reaches a **validation perplexity of 21.1**.
 
-> The shipped `config.yaml` is a **demo-scale run** (5,000 steps ≈ 20.5M tokens). Read [Pick a token budget](#pick-a-token-budget) before a real run.
 
----
+![Training overview](assets/plots/overview.png)
 
-## Architecture choices
+## Results
 
-| Component | What was chosen | Why |
+| Metric | Value |
+|---|---|
+| Parameters | 15,586,176 |
+| Tokens trained | 1.31B (84 tokens/param, 1.07 epochs) |
+| Steps | 10,000 × 131,072 tokens |
+| Hardware | 1 × NVIDIA A10G, bf16 |
+| Training time | 1.37 h |
+| Throughput (median) | 267,146 tokens/s |
+| Validation loss | **3.049** nats/token |
+| Validation perplexity | **21.1** |
+| Bits per byte | 1.125 |
+| Next-token top-1 accuracy | 43.3% |
+
+Validation loss at a few steps: 4.35 at step 500, 3.65 at 1k, 3.41 at 2k, 3.19 at 5k, 3.10 at 7.5k and **3.05 at 10k**. It was still falling at the end of the run.
+
+<table>
+<tr>
+<td><img src="assets/plots/loss.png" alt="Training and validation loss"></td>
+<td><img src="assets/plots/perplexity.png" alt="Validation perplexity"></td>
+</tr>
+<tr>
+<td><img src="assets/plots/lr.png" alt="Learning-rate schedule"></td>
+<td><img src="assets/plots/grad_norm.png" alt="Gradient norm"></td>
+</tr>
+</table>
+
+## Architecture
+
+![miniSLM architecture](assets/architecture/architecture.png)
+
+| Component | Choice | Why |
 |---|---|---|
-| Overall | Decoder-only, causal next-token prediction | Simplest architecture that learns to generate; no encoder/decoder overhead |
-| Size | `d_model=384`, 6 layers, 6 heads (`head_dim=64`), vocab 16k | Trains end-to-end on one consumer GPU in hours; easy to ablate |
-| Attention | **GQA**: 6 query heads / 2 KV heads (3:1) | KV cache 3× smaller at inference, quality close to full MHA |
-| Attention shape | **Hybrid SWA**: every 4th layer global, rest windowed | Long-context cost stays bounded while a few layers keep global recall |
-| Positions | **RoPE**, optional **YaRN** (`rope_scale`) | Relative positions + length extrapolation; YaRN stretches context cheaply |
-| Normalization | **Pre-norm RMSNorm** (no mean, no bias) | Cheaper than LayerNorm, stable residual stream (`∂x_out/∂x_in ≈ 1 + …`) |
-| FFN | **SwiGLU**, `d_ff = 8/3 · d_model = 1024` | Gating improves quality at equal parameter budget |
-| Embeddings | **Tied** input/output weights | Saves 6.1M params (~39% of the model) with no quality loss at this size |
-| Biases | None (LLaMA-style) | Fewer params, standard modern practice |
-| Tokenizer | Byte-level **BPE**, 16,000 tokens | Handles arbitrary text/code; `<|endoftext|>` used between documents |
-| Data | Streamed JSONL → EOS-separated, packed to 512-token windows | Zero disk footprint, every window is full-length, no cross-document attention |
+| Model type | Decoder-only, next-token prediction | The simplest setup that learns to generate text |
+| Size | `d_model` 384, 6 blocks, context 512 | Trains end to end on one 24 GB GPU in under 2 hours |
+| Tokenizer | Byte-level BPE, 16,000 tokens | No unknown tokens. The embedding stays at 39% of the model; 32k would take over half |
+| Normalisation | Pre-norm **RMSNorm** | Clean residual path, stable at lr 1.5e-3. Cheaper than LayerNorm |
+| Attention | **GQA**: 6 query heads, 2 KV heads | 3× smaller KV cache and 1.18M fewer parameters, with quality close to full multi-head |
+| Attention layout | **Hybrid**: blocks 0 and 4 global, blocks 1, 2, 3, 5 sliding-window (312) | Local layers cost O(T·W); global layers keep long-range access (Mistral / Gemma style) |
+| Positions | **RoPE**, optional **YaRN** (`rope_scale`) | Relative positions with zero parameters; YaRN allows longer contexts later |
+| Feed-forward | **SwiGLU**, hidden size 1,024 (8/3 × 384) | Gated FFNs beat ReLU/GELU at equal parameter count |
+| Output head | **Tied** to the token embedding | Saves 6.14M parameters (a 39% larger model otherwise) |
+| Biases | None | Fewer parameters, no quality loss (LLaMA-style) |
+| Init | N(0, 0.02), with `o_proj` and `w2` scaled by 1/√(2·n_layers) | Keeps the residual stream's variance flat across depth (GPT-2) |
 
-Parameter breakdown: `6.1M` tied embedding + `6 × 1.57M` blocks + final norm ≈ **15,586,176**.
+### Grouped-query attention
 
-## Training choices
+![Grouped-query attention](assets/architecture/gqa.png)
 
-| Setting | Value | Why |
-|---|---|---|
-| Optimizer | AdamW, β=(0.9, 0.95), wd=0.1 | Standard for transformers; decoupled weight decay |
-| LR schedule | 200-step linear warmup → cosine to 10% | Warmup avoids early divergence; cosine decays for fine convergence |
-| Precision | bf16 autocast on CUDA (fp16 + GradScaler supported) | ~2× faster, no loss-scale needed for bf16 |
-| Batch | `batch_size=8` × `grad_accum=1`, seq 512 → 4,096 tokens/step | Fits any 8GB+ GPU; raise `grad_accum` for a bigger effective batch |
-| Clipping | grad norm 1.0 | Standard stability insurance |
-| Validation | 500k tokens reserved from the head of the stream | Held-out loss without a second file |
-| Checkpoints | `latest.pt`, `best.pt`, `step_N.pt`, **auto-resume** | Crash-safe long runs; resuming replays the stream prefix exactly |
-| Extras | optional W&B, optional HF checkpoint upload (`hf_push_repo`) | Monitoring and durable checkpoints on rented machines |
+### Hybrid sliding-window attention
+
+![Attention masks](assets/architecture/attention_masks.png)
+
+Global blocks call `scaled_dot_product_attention(is_causal=True, enable_gqa=True)`, so PyTorch can use the FlashAttention kernel. Window blocks pass a precomputed boolean band mask.
+
+At 512 tokens the window layers save little compute. The layout really pays off once `max_seq_len` grows; see the PDF, section 3.5.
+
+### RoPE and SwiGLU
+
+![RoPE](assets/architecture/rope.png)
+
+![SwiGLU](assets/architecture/swiglu.png)
+
+### Parameter budget
+
+![Parameter breakdown](assets/architecture/parameters.png)
+
+| Component | Parameters |
+|---|---|
+| Token embedding / LM head (tied) | 6,144,000 |
+| Attention (Q, K, V, O) × 6 | 2,359,296 |
+| SwiGLU FFN × 6 | 7,077,888 |
+| RMSNorm scales | 4,992 |
+| **Total** | **15,586,176** |
+
+## Data and training pipeline
+
+![Pipeline](assets/architecture/pipeline.png)
+
+**Corpus.** 1,131,717 documents, 1.87 GB compressed (5.36 GB of text). By tokens: web 53.5%, synthetic textbooks 14.0%, instruction 13.8%, math 9.4%, code 9.3%.
+
+**Cleaning** (`prepare_data.py`) does four things:
+- drops documents over 100k characters
+- drops highly repetitive documents (zlib ratio below 0.12)
+- drops mostly non-ASCII documents
+- strips license headers from code
+
+**Tokenize once.** Every document is tokenized a single time, followed by `<|endoftext|>`, into flat `uint16` files: `train.bin` holds 1,226,028,533 tokens and `val.bin` holds 655,035. Validation documents are sampled at random across the whole corpus.
+
+**Training** reads non-overlapping 512-token windows from a memory-map, in a seeded random order. The sampler state is saved in each checkpoint, so resuming continues exactly where the run stopped.
+
+| Setting | Value |
+|---|---|
+| Optimizer | AdamW (fused), β = (0.9, 0.95), weight decay 0.1 on matrices only |
+| Learning rate | 1.5e-3 peak, 500-step warmup, cosine decay to 1.5e-4 |
+| Batch | 64 × 512 × 4 grad-accum = 131,072 tokens/step |
+| Steps | 10,000 |
+| Precision | bf16 autocast, TF32 matmuls, `torch.compile` |
+| Gradient clipping | 1.0 |
+| Eval / checkpoints | every 500 / 1,000 steps, auto-resume |
+
+## Samples
+
+Temperature 0.8, top-k 50, top-p 0.9 (more in [`assets/samples.md`](assets/samples.md)):
+
+> **Once upon a time**, there was a small town named Ciricidae. […] One sunny afternoon, a group of friendly bees came across a small group of tiny penguins. The bees were so curious they could talk to each other in their favorite language.
+
+> **Human: What is photosynthesis? Assistant:** Photosynthesis is a process by which plants produce light and nutrients, which are essential for photosynthesis. The production of energy is essential for the growth and development of plants.
+
+The model writes fluent, well-structured English, code and chat turns, but its facts and reasoning are unreliable. That is expected at 15.6M parameters.
 
 ## Quickstart
 
+### Local
+
 ```bash
 uv sync
-
-# A 16k tokenizer trained on this exact corpus ships in the repo;
-# retrain only if you change the corpus (see Tokenizer below).
-
-uv run python main.py train          # data streams straight from Hugging Face
-uv run python main.py generate "The transformer architecture"
+uv run python main.py generate --checkpoint checkpoints/best.pt "Once upon a time"
+uv run python main.py train          # uses config.yaml; needs data/tokenized/*.bin from prepare_data.py
 ```
 
-`zstandard` is required to stream the `.zst` corpus and is already in `pyproject.toml`. Without it you get `ValueError: Compression type zstd not supported`.
+### On Modal (how this model was trained)
 
-## Data
-
-```python
-from datasets import load_dataset
-
-ds = load_dataset(
-    "json",
-    data_files="https://huggingface.co/datasets/salisai/slm-pretrain-corpus/resolve/main/final_corpus.jsonl.zst",
-    split="train",
-    streaming=True,
-)
-```
-
-The corpus ships as one 1.87 GB zstd JSONL file (~5.36 GB of text). Mix by tokens: general web 53.5%, synthetic textbooks 14.0%, instruction 13.8%, math 9.4%, code 9.3%. `train.py` streams it, tokenizes on the fly, inserts `<|endoftext|>` between documents, and packs fixed 512-token windows.
-
-### Pick a token budget
-
-```
-tokens/step = batch_size × max_seq_len × grad_accum
-
-Chinchilla-optimal (~20 tokens/param) : 15.6M × 20  ≈ 310M tokens ≈  75k steps
-One full pass over the corpus         : 1.28B tokens            ≈ 312k steps
-```
-
-Set `training.max_steps` accordingly. A full epoch is usually overkill for a 15.6M model; 300M–1B tokens is the sweet spot.
-
-## Tokenizer
-
-The shipped `tokenizer/domain_tokenizer.json` was trained on the same corpus the model is pretrained on, streamed directly from Hugging Face.
-
-| Property | Value |
-|---|---|
-| Type | Byte-level BPE (full byte alphabet, so no `unk` in practice) |
-| Vocabulary | **16,000** tokens |
-| Training data | `final_corpus.jsonl.zst`, streamed + shuffled (10k-doc buffer), **100,000 documents ≈ 128M tokens** |
-| Mix seen | general web, synthetic textbooks, instruction, math, code |
-| Compression | **3.99 chars/token** on held-out corpus documents |
-| Average document | **1,284 tokens** |
-| Round-trip | 30/30 held-out documents decode byte-exact |
-| Build time | ~6 min on a 4-core laptop CPU (~1.5GB peak RAM) |
-
-Special tokens (fixed ids):
-
-| Token | Id | Role |
-|---|---|---|
-| `<|endoftext|>` | 0 | Document separator inserted between packed documents |
-| `<|pad|>` | 1 | Padding (unused, windows are always full) |
-| `<|unk|>` | 2 | Fallback (never fires — byte-level covers all input) |
-
-Fragmentation on this mixed corpus is healthy: common words are single tokens (`the`, `and`, `model`, `language`, `def`, `int`), while longer words like `transformer` → `trans/form/er` reflect the math/code share.
-
-Retrain it if you change the corpus or vocabulary size:
+Put `HF_TOKEN=<your write token>` in `.env`. It is git-ignored and never uploaded to the image. Then run:
 
 ```bash
-# Streams the corpus, trains, then prints compression + round-trip diagnostics
-uv run python tokenizer/train_tokenizer.py --source hf --max-docs 200000 --vocab-size 16000
-
-# Train on a local text file instead
-uv run python tokenizer/train_tokenizer.py --source local --files data/cleaned_corpus.txt
+uv run modal run utils/modal_app.py::prepare --smoke     # optional 2-minute check of the data step
+uv run modal run utils/modal_app.py::train --smoke       # optional 60-step GPU check
+uv run modal run utils/modal_app.py::prepare             # download, clean, tokenize -> Modal volume
+uv run modal run --detach utils/modal_app.py::train      # train on an A10G, then write the report
+uv run modal run utils/modal_app.py::download            # graphs + metrics -> ./assets
+uv run modal run utils/modal_app.py::upload --repo-id <user>/tinyLM   # private HF repo (add --public)
 ```
 
-Training reads documents through an iterator, so peak RAM stays low (the BPE merge table is the only large structure). The model's `vocab_size` (`config.yaml → tokenizer.vocab_size`) must match the trained vocabulary.
+Rerunning `train` resumes from the latest checkpoint on the volume.
 
-## Key config knobs (`config.yaml`)
+### Load from the Hugging Face Hub
 
-| Key | Meaning |
-|---|---|
-| `model.window_size` / `model.swa_global_every` | Sliding-window size and global-layer interval (currently 512 / 4; **SWA is a no-op unless seq_len > window_size**) |
-| `model.rope_scale` | YaRN factor: `1.0` off, `2.0` doubles usable context |
-| `data.source` | `hf` (stream) or `local` (one text file) |
-| `data.val_tokens` | Tokens reserved from the stream head for validation |
-| `data.max_docs` | Cap documents (great for smoke tests) |
-| `data.hf_push_repo` | Optional HF model repo; uploads `latest.pt`/`best.pt` after saves |
-| `training.grad_accum` | Effective batch = `batch_size × grad_accum` |
-| `training.resume` | `auto`, `false`, or an explicit checkpoint path |
-| `training.compile` | `torch.compile` the model |
+```python
+import json, sys, torch
+from huggingface_hub import snapshot_download
+from safetensors.torch import load_model
+from tokenizers import Tokenizer
 
-## Project layout
+path = snapshot_download("salisai/tinyLM")
+sys.path.insert(0, f"{path}/model")
+from model import miniSLM
 
-```
-main.py                     CLI: train / generate
-train.py                    Streaming + local training loop (AMP, resume, eval)
-generate.py                 Temperature / top-k / top-p sampling
-config.yaml                 Model, data, training, generation config
-model/
-  model.py                  miniSLM: embedding → blocks → tied head
-  block.py                  Pre-norm transformer block
-  attention.py              GQA + causal/SWA masking via SDPA
-  rope.py                   RoPE + YaRN scaling
-  rmsnorm.py                RMSNorm
-  ffn.py                    SwiGLU
-tokenizer/
-  train_tokenizer.py        Local + HF-streaming BPE training
-  domain_tokenizer.json     Trained tokenizer
+cfg = json.load(open(f"{path}/config.json"))
+model = miniSLM(**cfg["model_args"]).eval()
+load_model(model, f"{path}/model.safetensors")
+tok = Tokenizer.from_file(f"{path}/tokenizer.json")
+
+ids = torch.tensor([tok.encode("The theory of evolution").ids])
+print(tok.decode(model.generate(ids, max_new_tokens=60, temperature=0.8)[0].tolist()))
 ```
 
-## Known limitations / next steps
 
-- Generation is O(n²) per token — no KV cache yet. Fine at 512 context, the obvious next win.
-- Default SWA window equals the sequence length, so all layers behave as full attention. Set `window_size=256` (or raise `max_seq_len` with `rope_scale`) to actually exercise it.
-- Fixed-offset chunking can cut sentences mid-way; random-offset batching or document-boundary-aware packing is a quality refinement.
+## Limitations and next steps
 
-For the full guide to renting a GPU and training the whole model, see [training.md](training.md).
+- **No KV cache** in generation yet. GQA already makes that cache 3× smaller.
+- **Sliding windows don't pay off at 512 tokens.** A longer context with YaRN would show the benefit.
+- **Windows can span two documents.** Attention is not blocked at `<|endoftext|>`; document masking would fix this.
+- **Single run, no ablations.** Next to try: GQA vs MHA, hybrid vs all-global attention, a 32k vocabulary, and a 2–3× longer run.
+- **Evaluation is perplexity only.** Small benchmarks such as HellaSwag or LAMBADA, or a short instruction-tuning stage, would show more.
+
+## References
+
+Vaswani et al. 2017 (Transformer) · Radford et al. 2019 (GPT-2) · Zhang & Sennrich 2019 (RMSNorm) · Shazeer 2020 (GLU variants) · Su et al. 2021 (RoPE) · Hoffmann et al. 2022 (Chinchilla) · Touvron et al. 2023 (LLaMA) · Ainslie et al. 2023 (GQA) · Jiang et al. 2023 (Mistral) · Peng et al. 2023 (YaRN) · Gemma Team 2024–25 (Gemma 2/3)
