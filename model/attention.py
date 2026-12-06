@@ -65,6 +65,11 @@ class GroupedQueryAttention(nn.Module):
         self.o_proj = nn.Linear(n_heads * self.head_dim, d_model, bias=False)
 
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base, scale=rope_scale)
+        if self.is_window:
+            i = torch.arange(max_seq_len)
+            dist = i[:, None] - i[None, :]
+            allowed = (dist >= 0) & (dist < window_size)
+            self.register_buffer("window_mask", allowed, persistent=False)
 
     def forward(self, x: torch.Tensor, causal_mask: bool = True) -> torch.Tensor:
         """
@@ -91,35 +96,23 @@ class GroupedQueryAttention(nn.Module):
         # k, v shape: (batch, n_kv_heads, seq_len, head_dim)
 
         cos, sin = self.rope(seq_len) # compute an array of rotation angles for this seq_len
-        q = apply_rope(q, cos, sin) # 
+        q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
- 
-        k = self._repeat_kv(k)  # (batch, n_heads, seq_len, head_dim)
-        v = self._repeat_kv(v)  # (batch, n_heads, seq_len, head_dim)
+        q = q.type_as(v)
+        k = k.type_as(v)
 
-        if causal_mask: 
-            future_mask = torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool).triu(diagonal=1)
+        if causal_mask and not self.is_window:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
 
-            if self.is_window: 
-                past_mask= torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool).tril(diagonal=-self.window_size)
-                forbidden_mask = future_mask | past_mask #block token outside this range
+        elif causal_mask:
+            k = self._repeat_kv(k)
+            v = self._repeat_kv(v)
+            mask = self.window_mask[:seq_len, :seq_len]
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
 
-            else: 
-                forbidden_mask = future_mask 
-
-            attn_mask = ~forbidden_mask
-            attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)
-        else: 
-            attn_mask = None 
-
-        # it can hand flashattention under the hood 
-        out = F.scaled_dot_product_attention(
-            q, k, v, 
-            attn_mask=attn_mask, 
-            dropout_p=0.0 if self.training else 0.0, 
-            is_causal=False
-        )
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
 
         out = out.transpose(1, 2).contiguous().view(batch, seq_len, self.n_heads * self.head_dim)
         return self.o_proj(out)

@@ -58,7 +58,7 @@ class RotaryEmbedding(nn.Module):
             inv_freq = self._apply_yarn_scaling(inv_freq)
 
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._build_cache(max_seq_len * int(scale))
+        self._build_cache(int(max_seq_len * scale))
 
     def _apply_yarn_scaling(self, inv_freq: torch.Tensor) -> torch.Tensor:
         """calculate specific targeted interpolation values accross RoPE dimensions"""
@@ -83,7 +83,7 @@ class RotaryEmbedding(nn.Module):
         return torch.tensor(yarn_inv_freq, dtype=torch.float32)
 
     def _build_cache(self, seq_len: int):
-        positions = torch.arange(seq_len).float()  # shape: (seq_len,)
+        positions = torch.arange(seq_len, device=self.inv_freq.device).float()  # shape: (seq_len,)
 
         # shape: (seq_len, head_dim/2)
         angles = torch.outer(positions, self.inv_freq)

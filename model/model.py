@@ -3,6 +3,8 @@ The complete model: token embedding -> N transformer blocks -> final norm
 -> output projection (tied to the embedding weights) -> logits.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -76,6 +78,9 @@ class miniSLM(nn.Module):
         # for training transformers from scratch (helps early training
         # stability)
         self.apply(self._init_weights)
+        for name, p in self.named_parameters():
+            if name.endswith("o_proj.weight") or name.endswith("w2.weight"):
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * n_layers))
 
     def tie_weights(self):
         self.output_proj.weight = self.token_embedding.weight

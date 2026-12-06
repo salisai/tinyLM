@@ -4,7 +4,7 @@ model:
   n_heads: 6
   n_kv_heads: 2
   max_seq_len: 512
-  window_size: 512         # local attention window (only matters if < max_seq_len)
+  window_size: 312         # local attention window (only matters if < max_seq_len)
   swa_global_every: 4      # every 4th layer is full attention, rest windowed (0 = all global)
   rope_base: 10000.0
   rope_scale: 1.0          # YaRN context expansion factor (1.0 = off)
@@ -14,33 +14,35 @@ tokenizer:
   vocab_size: 16000
 
 data:
-  source: hf               # "hf" streams from Hugging Face, "local" reads a text file
+  source: bin             # "hf" streams from Hugging Face, "local" reads a text file
   hf_data_files: https://huggingface.co/datasets/salisai/slm-pretrain-corpus/resolve/main/final_corpus.jsonl.zst
   hf_split: train
   text_field: text
+  source_field: null
   local_path: data/cleaned_corpus.txt
-  shuffle_buffer: 10000    # streaming shuffle buffer (docs)
+  bin_dir: data/tokenized
   seed: 42
-  val_tokens: 500000       # tokens reserved from the head of the stream for validation
+  val_fraction: 0.0005     # tokens reserved from the head of the stream for validation
   max_docs: null           # cap number of docs (useful for smoke tests)
   min_doc_chars: 0         # skip documents shorter than this
   hf_push_repo: null       # optional HF model repo to upload latest.pt/best.pt to
 
 training:
-  batch_size: 8
-  grad_accum: 1            # effective batch = batch_size * grad_accum
-  learning_rate: 3.0e-4
+  num_workers: 2
+  batch_size: 64
+  grad_accum: 4           # effective batch = batch_size * grad_accum
+  learning_rate: 1.5e-3
   min_lr_ratio: 0.1        # cosine floor as a fraction of peak lr
   weight_decay: 0.1
   betas: [0.9, 0.95]
-  max_steps: 5000
-  warmup_steps: 200
+  max_steps: 10000
+  warmup_steps: 500
   grad_clip: 1.0
   amp: true                # mixed precision on CUDA
   amp_dtype: bf16          # "bf16" or "fp16"
-  compile: false           # torch.compile the model (slower first step, faster after)
-  eval_interval: 250
-  save_interval: 500
+  compile: true           # torch.compile the model (slower first step, faster after)
+  eval_interval: 500
+  save_interval: 1000
   log_interval: 10
   checkpoint_dir: checkpoints
   resume: auto             # "auto", false, or a path to a .pt checkpoint

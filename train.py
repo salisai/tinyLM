@@ -1,13 +1,13 @@
 """
-Training loop for miniSLM.
+Training loop for tinyLM
 
 Two data modes, selected by `data.source` in config.yaml:
 
-    "hf"    streams a Hugging Face JSONL corpus (optionally .zst), tokenizes
-            documents on the fly, and packs them into fixed-length windows
-            separated by <|endoftext|>. Nothing is written to disk. A token
-            prefix at the head of the stream is reserved for validation.
-            Resuming replays the stream prefix instead of storing an index.
+    "bin"   reads the pre-tokenized uint16 files written by prepare_data.py
+            (run it once first). Training samples non-overlapping 512-token
+            windows in a seeded random order across the whole file via
+            np.memmap, so no tokenization happens during training. Resuming
+            jumps straight to the right position in that order.
 
     "local" reads one local text file fully into memory, tokenizes it, and
             splits it into train/val windows.
@@ -18,18 +18,21 @@ gradient clipping, periodic eval/checkpointing, auto-resume, wandb logging.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import random
 import sys
 import time
-from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
-from torch.utils.data import DataLoader, Dataset, IterableDataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent
@@ -88,12 +91,12 @@ def amp_context(device: torch.device, tcfg: dict):
 class TokenChunkDataset(Dataset):
     """Non-overlapping fixed-length windows from a 1-D token stream."""
 
-    def __init__(self, token_ids: list[int], seq_len: int):
+    def __init__(self, token_ids, seq_len: int):
         if len(token_ids) <= seq_len:
             raise ValueError(
                 f"Need more than {seq_len} tokens for training, got {len(token_ids)}."
             )
-        self.data = torch.tensor(token_ids, dtype=torch.long)
+        self.data = torch.as_tensor(np.asarray(token_ids, dtype=np.int64))
         self.seq_len = seq_len
         self.n_chunks = (len(token_ids) - seq_len) // seq_len
 
@@ -108,59 +111,68 @@ class TokenChunkDataset(Dataset):
         return x, y
 
 
-class PackedStreamDataset(IterableDataset):
+class MemmapWindowDataset(Dataset):
     """
-    Tokenizes a stream of documents and yields (x, y) windows of `seq_len`
-    tokens. A <|endoftext|> token separates documents so no window crosses
-    a document boundary unsupervised.
-
-    `skip_tokens` makes the FIRST pass skip that many tokens of the packed
-    stream, which is how training resumes after a checkpoint. Later passes
-    (a new epoch) start from the beginning.
+    Non-overlapping `seq_len` windows read lazily from a flat uint16 token
+    file. The file is opened with np.memmap on first access (per DataLoader
+    worker), so only the bytes a window needs are read and the OS page cache
+    keeps hot data in RAM.
     """
 
-    def __init__(
-        self,
-        text_factory,
-        tokenizer,
-        seq_len: int,
-        eos_id: int,
-        skip_tokens: int = 0,
-    ):
-        self.text_factory = text_factory
-        self.tokenizer = tokenizer
+    def __init__(self, path: str | Path, seq_len: int, dtype=np.uint16):
+        self.path = str(path)
         self.seq_len = seq_len
-        self.eos_id = eos_id
-        self.skip_tokens = skip_tokens
-        self._first_pass = True
+        self.dtype = np.dtype(dtype)
+        self.n_tokens = os.path.getsize(self.path) // self.dtype.itemsize
+        if self.n_tokens <= seq_len:
+            raise ValueError(
+                f"{self.path} has {self.n_tokens} tokens; need more than {seq_len}."
+            )
+        self.n_windows = (self.n_tokens - 1) // seq_len
+        self._data = None
+
+    def __getstate__(self):
+        # Don't pickle an open memmap into worker processes.
+        state = self.__dict__.copy()
+        state["_data"] = None
+        return state
+
+    def __len__(self) -> int:
+        return self.n_windows
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._data is None:
+            self._data = np.memmap(self.path, dtype=self.dtype, mode="r")
+        start = idx * self.seq_len
+        chunk = torch.from_numpy(
+            self._data[start : start + self.seq_len + 1].astype(np.int64)
+        )
+        return chunk[:-1], chunk[1:]
+
+
+class ResumableRandomSampler(Sampler[int]):
+    """
+    Endless stream of window indices: epoch e is a fresh random permutation
+    seeded with (seed + e). Every window is seen exactly once per epoch.
+
+    Setting `start` (a count of samples already consumed) before iterating
+    resumes at exactly that point in the sequence, with no data replay.
+    """
+
+    def __init__(self, n: int, seed: int):
+        self.n = n
+        self.seed = seed
+        self.start = 0
 
     def __iter__(self):
-        skip = self.skip_tokens if self._first_pass else 0
-        self._first_pass = False
-
-        buffer = array("I")
-        for text in self.text_factory():
-            ids = self.tokenizer.encode(text).ids
-
-            if skip > 0:
-                if skip >= len(ids) + 1:
-                    skip -= len(ids) + 1
-                    continue
-                if skip == len(ids):
-                    continue
-                ids = ids[skip:]
-                skip = 0
-
-            buffer.extend(ids)
-            buffer.append(self.eos_id)
-
-            while len(buffer) >= self.seq_len + 1:
-                chunk = buffer[: self.seq_len + 1]
-                del buffer[: self.seq_len]
-                yield (
-                    torch.tensor(chunk[:-1], dtype=torch.long),
-                    torch.tensor(chunk[1:], dtype=torch.long),
-                )
+        epoch, offset = divmod(self.start, self.n)
+        while True:
+            g = torch.Generator()
+            g.manual_seed(self.seed + epoch)
+            perm = torch.randperm(self.n, generator=g)
+            yield from perm[offset:].tolist()
+            epoch += 1
+            offset = 0
 
 
 def tokenize_corpus(path: str | Path, tokenizer) -> list[int]:
@@ -180,77 +192,56 @@ def get_eos_id(tokenizer) -> int:
     return 0 if eos_id is None else eos_id
 
 
-def build_streaming_data(
-    cfg: TrainConfig, tokenizer
-) -> tuple[PackedStreamDataset, list[int]]:
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def build_bin_data(
+    cfg: TrainConfig, tokenizer, tokenizer_path: Path
+) -> tuple[MemmapWindowDataset, np.ndarray]:
     """
-    Builds the streaming train dataset plus an in-memory validation token
-    list. The validation tokens are the head of the shuffled stream; the
-    training stream then skips exactly the documents consumed for validation.
+    Opens the files written by prepare_data.py: train.bin as a memmapped
+    window dataset, val.bin loaded into memory (it is small).
     """
-    from datasets import load_dataset
+    bin_dir = Path(cfg.data.get("bin_dir", "data/tokenized"))
+    if not bin_dir.is_absolute():
+        bin_dir = ROOT / bin_dir
+    meta_path = bin_dir / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(
+            f"No pre-tokenized data at {bin_dir}. Run `python prepare_data.py` first."
+        )
+    meta = json.loads(meta_path.read_text())
 
-    dcfg = cfg.data
-    seed = int(dcfg.get("seed", 42))
-    text_field = dcfg.get("text_field", "text")
-    min_chars = int(dcfg.get("min_doc_chars", 0) or 0)
-    max_docs = dcfg.get("max_docs")
-    max_docs = int(max_docs) if max_docs is not None else None
-
-    base = load_dataset(
-        "json",
-        data_files=dcfg["hf_data_files"],
-        split=dcfg.get("hf_split", "train"),
-        streaming=True,
-    )
-    shuffle_buffer = int(dcfg.get("shuffle_buffer", 0) or 0)
-    if shuffle_buffer > 0:
-        base = base.shuffle(buffer_size=shuffle_buffer, seed=seed)
-
-    eos_id = get_eos_id(tokenizer)
-    val_target = int(dcfg.get("val_tokens", 0) or 0)
-
-    val_ids: list[int] = []
-    consumed_docs = 0
-    if val_target > 0:
-        buffer = array("I")
-        for i, doc in enumerate(base):
-            if max_docs is not None and i >= max_docs:
-                break
-            consumed_docs = i + 1
-            text = doc.get(text_field)
-            if not text or len(text) < min_chars:
-                continue
-            ids = tokenizer.encode(text).ids
-            buffer.extend(ids)
-            buffer.append(eos_id)
-            if len(buffer) >= val_target:
-                break
-        val_ids = buffer[:val_target].tolist()
-        print(
-            f"Validation: reserved {len(val_ids):,} tokens "
-            f"from the first {consumed_docs:,} documents"
+    # Refuse to train on token ids produced by a different tokenizer.
+    if meta["vocab_size"] != tokenizer.get_vocab_size() or meta["eos_id"] != get_eos_id(
+        tokenizer
+    ):
+        raise ValueError(
+            f"{bin_dir} was built with vocab_size={meta['vocab_size']}, "
+            f"eos_id={meta['eos_id']}, which doesn't match the current tokenizer. "
+            "Re-run `python prepare_data.py --overwrite`."
+        )
+    if meta.get("tokenizer_sha256") and meta["tokenizer_sha256"] != file_sha256(
+        tokenizer_path
+    ):
+        raise ValueError(
+            f"Tokenizer file changed since {bin_dir} was built. "
+            "Re-run `python prepare_data.py --overwrite`."
         )
 
-    def text_factory():
-        def gen():
-            for i, doc in enumerate(base.skip(consumed_docs)):
-                if max_docs is not None and consumed_docs + i >= max_docs:
-                    break
-                text = doc.get(text_field)
-                if not text or len(text) < min_chars:
-                    continue
-                yield text
-
-        return gen()
-
-    train_ds = PackedStreamDataset(
-        text_factory=text_factory,
-        tokenizer=tokenizer,
-        seq_len=cfg.model["max_seq_len"],
-        eos_id=eos_id,
+    seq_len = cfg.model["max_seq_len"]
+    train_ds = MemmapWindowDataset(bin_dir / "train.bin", seq_len)
+    val_tokens = np.fromfile(bin_dir / "val.bin", dtype=np.uint16).astype(np.int64)
+    print(
+        f"Data: {train_ds.n_tokens:,} train tokens ({len(train_ds):,} windows) | "
+        f"{len(val_tokens):,} val tokens from {meta.get('val_docs', 0):,} docs"
     )
-    return train_ds, val_ids
+    return train_ds, val_tokens
 
 
 def build_local_data(cfg: TrainConfig, tokenizer) -> tuple[TokenChunkDataset, list[int]]:
@@ -276,7 +267,7 @@ def build_local_data(cfg: TrainConfig, tokenizer) -> tuple[TokenChunkDataset, li
 
 
 def build_val_loader(
-    val_tokens: list[int], seq_len: int, batch_size: int
+    val_tokens, seq_len: int, batch_size: int
 ) -> DataLoader | None:
     if len(val_tokens) <= seq_len:
         print(
@@ -422,12 +413,13 @@ def resolve_resume_path(tcfg: dict, checkpoint_dir: Path) -> Path | None:
     return candidate
 
 
-def train(config_path: str | Path = "config.yaml") -> None:
+def train(config_path: str | Path = "config.yaml", on_checkpoint=None) -> None:
     cfg = load_config(config_path)
     tcfg = cfg.training
     set_seed(tcfg.get("seed", 42))
     device = get_device()
     print(f"Using device: {device}")
+    torch.set_float32_matmul_precision("high")
 
     tokenizer_path = ROOT / cfg.tokenizer["path"]
     if not tokenizer_path.exists():
@@ -451,22 +443,41 @@ def train(config_path: str | Path = "config.yaml") -> None:
     max_steps = int(tcfg["max_steps"])
     tokens_per_step = batch_size * seq_len * grad_accum
 
-    data_source = cfg.data.get("source", "local")
-    if data_source == "hf":
-        train_ds, val_tokens = build_streaming_data(cfg, tokenizer)
-    else:
+    data_source = cfg.data.get("source", "bin")
+    if data_source == "bin":
+        train_ds, val_tokens = build_bin_data(cfg, tokenizer, tokenizer_path)
+    elif data_source == "local":
         train_ds, val_tokens = build_local_data(cfg, tokenizer)
+    else:
+        raise ValueError(
+            f"Unknown data.source {data_source!r}. Use 'bin' (run prepare_data.py "
+            "first; this replaces the old 'hf' streaming mode) or 'local'."
+        )
 
     val_loader = build_val_loader(val_tokens, seq_len, batch_size)
-    is_streaming = isinstance(train_ds, IterableDataset)
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=not is_streaming,
-        drop_last=not is_streaming,
-        num_workers=0,
-        pin_memory=device.type == "cuda",
-    )
+    pin = device.type == "cuda"
+    sampler = None
+    if isinstance(train_ds, MemmapWindowDataset):
+        num_workers = int(tcfg.get("num_workers", 2))
+        sampler = ResumableRandomSampler(len(train_ds), seed=int(cfg.data.get("seed", 42)))
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=pin,
+            persistent_workers=num_workers > 0,
+            prefetch_factor=4 if num_workers > 0 else None,
+        )
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=True,
+            num_workers=0,
+            pin_memory=pin,
+        )
 
     model = build_model(cfg, vocab_size, device)
     param_count = sum(p.numel() for p in model.parameters())
@@ -480,11 +491,21 @@ def train(config_path: str | Path = "config.yaml") -> None:
         print("Compiling model with torch.compile ...")
         model = torch.compile(model)
 
+    weight_decay = float(tcfg.get("weight_decay", 0.1))
+    decay_params, no_decay_params = [], []
+    for _, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        (decay_params if p.dim() >= 2 else no_decay_params).append(p)
+
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=float(tcfg["learning_rate"]),
         betas=tuple(tcfg.get("betas", (0.9, 0.95))),
-        weight_decay=float(tcfg.get("weight_decay", 0.1)),
+        fused=device.type == "cuda",
     )
 
     _, amp_enabled, amp_dtype = amp_context(device, tcfg)
@@ -497,6 +518,16 @@ def train(config_path: str | Path = "config.yaml") -> None:
 
     checkpoint_dir = ROOT / tcfg.get("checkpoint_dir", "checkpoints")
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = checkpoint_dir / "metrics.jsonl"
+
+    def log_metrics(record: dict) -> None:
+        record["time"] = time.time()
+        with open(metrics_path, "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def checkpoint_saved() -> None:
+        if on_checkpoint is not None:
+            on_checkpoint()
 
     step = 0
     tokens_seen = 0
@@ -508,8 +539,9 @@ def train(config_path: str | Path = "config.yaml") -> None:
         step = int(ckpt.get("step", 0))
         tokens_seen = int(ckpt.get("tokens_seen", step * tokens_per_step))
         best_val = float(ckpt.get("best_val", float("inf")))
-        if is_streaming:
-            train_ds.skip_tokens = tokens_seen
+        if sampler is not None:
+            # Jump to the exact sample position; no data is re-read.
+            sampler.start = tokens_seen // seq_len
         print(f"Resumed {resume_path.name} at step {step:,} ({tokens_seen:,} tokens)")
 
     if step >= max_steps:
@@ -525,8 +557,25 @@ def train(config_path: str | Path = "config.yaml") -> None:
             config=yaml.safe_load(open(config_path)),
         )
 
+    log_metrics(
+        {
+            "type": "run_start",
+            "step": step,
+            "tokens": tokens_seen,
+            "params": param_count,
+            "device": torch.cuda.get_device_name(0) if device.type == "cuda" else device.type,
+            "precision": str(amp_dtype).split(".")[-1] if amp_enabled else "fp32",
+            "tokens_per_step": tokens_per_step,
+            "max_steps": max_steps,
+            "train_tokens_available": int(getattr(train_ds, "n_tokens", 0)),
+            "val_tokens": int(len(val_tokens)),
+            "config": {"model": cfg.model, "training": tcfg},
+        }
+    )
+
     model.train()
-    running_loss = 0.0
+    running_loss = torch.zeros((), device=device)
+    running_gnorm = torch.zeros((), device=device)
     log_interval = int(tcfg.get("log_interval", 10))
     eval_interval = int(tcfg.get("eval_interval", 0) or 0)
     save_interval = int(tcfg.get("save_interval", 0) or 0)
@@ -554,7 +603,7 @@ def train(config_path: str | Path = "config.yaml") -> None:
             pg["lr"] = lr
 
         optimizer.zero_grad(set_to_none=True)
-        micro_loss = 0.0
+        micro_loss = torch.zeros((), device=device)
         for _ in range(grad_accum):
             x, y = next_batch()
             x = x.to(device, non_blocking=True)
@@ -568,12 +617,14 @@ def train(config_path: str | Path = "config.yaml") -> None:
                 )
 
             (loss / grad_accum).backward()
-            micro_loss += loss.item()
+            micro_loss += loss.detach().float()
 
         if scaler.is_enabled():
             scaler.unscale_(optimizer)
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), grad_clip if grad_clip > 0 else float("inf")
+        )
+        running_gnorm += grad_norm.detach().float()
         if scaler.is_enabled():
             scaler.step(optimizer)
             scaler.update()
@@ -585,12 +636,25 @@ def train(config_path: str | Path = "config.yaml") -> None:
         log_tokens += tokens_per_step
         running_loss += micro_loss / grad_accum
         pbar.update(1)
-        pbar.set_postfix(loss=f"{micro_loss / grad_accum:.4f}", lr=f"{lr:.2e}")
 
         if log_interval > 0 and step % log_interval == 0:
-            avg_loss = running_loss / log_interval
+            avg_loss = running_loss.item() / log_interval
+            avg_gnorm = running_gnorm.item() / log_interval
+            pbar.set_postfix(loss=f"{avg_loss:.4f}", lr=f"{lr:.2e}")
             elapsed = max(time.time() - log_time, 1e-9)
             tok_per_sec = log_tokens / elapsed
+            log_metrics(
+                {
+                    "type": "train",
+                    "step": step,
+                    "tokens": tokens_seen,
+                    "loss": avg_loss,
+                    "lr": lr,
+                    "grad_norm": avg_gnorm,
+                    "tok_per_sec": tok_per_sec,
+                    "interval_s": elapsed,
+                }
+            )
             print(
                 f"\nStep {step:,}: train_loss={avg_loss:.4f} lr={lr:.2e} "
                 f"tokens={tokens_seen:,} tok/s={tok_per_sec:,.0f}"
@@ -605,13 +669,23 @@ def train(config_path: str | Path = "config.yaml") -> None:
                     },
                     step=step,
                 )
-            running_loss = 0.0
+            running_loss.zero_()
+            running_gnorm.zero_()
             log_tokens = 0
             log_time = time.time()
 
         if val_loader is not None and eval_interval > 0 and step % eval_interval == 0:
             val_loss = evaluate(model, val_loader, device, tcfg)
             print(f"\nStep {step:,}: val_loss={val_loss:.4f}")
+            log_metrics(
+                {
+                    "type": "val",
+                    "step": step,
+                    "tokens": tokens_seen,
+                    "loss": val_loss,
+                    "ppl": math.exp(min(val_loss, 50.0)),
+                }
+            )
             if val_loss < best_val:
                 best_val = val_loss
                 save_checkpoint(
@@ -625,8 +699,10 @@ def train(config_path: str | Path = "config.yaml") -> None:
                     best_val,
                 )
                 push_checkpoint(cfg, checkpoint_dir)
+            checkpoint_saved()
             if use_wandb:
                 wandb.log({"val/loss": val_loss}, step=step)
+            log_time = time.time()
 
         if save_interval > 0 and step % save_interval == 0:
             save_checkpoint(
@@ -650,11 +726,35 @@ def train(config_path: str | Path = "config.yaml") -> None:
                 best_val,
             )
             push_checkpoint(cfg, checkpoint_dir)
+            checkpoint_saved()
             print(f"\nSaved checkpoint at step {step:,}")
+            log_time = time.time()
 
     pbar.close()
 
     final_val_loss = evaluate(model, val_loader, device, tcfg) if val_loader else None
+    if final_val_loss is not None:
+        log_metrics(
+            {
+                "type": "val",
+                "step": step,
+                "tokens": tokens_seen,
+                "loss": final_val_loss,
+                "ppl": math.exp(min(final_val_loss, 50.0)),
+            }
+        )
+        if final_val_loss < best_val:
+            best_val = final_val_loss
+            save_checkpoint(
+                checkpoint_dir / "best.pt",
+                model,
+                optimizer,
+                step,
+                cfg,
+                tokens_seen,
+                final_val_loss,
+                best_val,
+            )
     save_checkpoint(
         checkpoint_dir / "latest.pt",
         model,
@@ -671,6 +771,8 @@ def train(config_path: str | Path = "config.yaml") -> None:
         print("Training complete.")
 
     push_checkpoint(cfg, checkpoint_dir)
+    log_metrics({"type": "run_end", "step": step, "tokens": tokens_seen, "best_val": best_val})
+    checkpoint_saved()
     print(f"Latest checkpoint: {checkpoint_dir / 'latest.pt'}")
 
     if use_wandb:

@@ -1,0 +1,62 @@
+{
+  "checkpoint": "best.pt",
+  "checkpoint_step": 10000,
+  "params": 15586176,
+  "device": "NVIDIA A10",
+  "precision": "bfloat16",
+  "steps": 10000,
+  "tokens_trained": 1310720000,
+  "tokens_per_param": 84.1,
+  "tokens_per_step": 131072,
+  "train_tokens_available": 1226028533,
+  "epochs": 1.069,
+  "train_time_hours": 1.366,
+  "median_tokens_per_sec": 267146.0,
+  "final_train_loss": 3.1205,
+  "best_val_loss_logged": 3.0487,
+  "val_loss": 3.0492,
+  "val_perplexity": 21.1,
+  "val_bits_per_byte": 1.1253,
+  "val_top1_accuracy": 0.4333,
+  "val_tokens_scored": 654848,
+  "resumed_runs": 0,
+  "config": {
+    "model": {
+      "d_model": 384,
+      "n_layers": 6,
+      "n_heads": 6,
+      "n_kv_heads": 2,
+      "max_seq_len": 512,
+      "window_size": 312,
+      "swa_global_every": 4,
+      "rope_base": 10000.0,
+      "rope_scale": 1.0
+    },
+    "training": {
+      "num_workers": 4,
+      "batch_size": 64,
+      "grad_accum": 4,
+      "learning_rate": 0.0015,
+      "min_lr_ratio": 0.1,
+      "weight_decay": 0.1,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "max_steps": 10000,
+      "warmup_steps": 500,
+      "grad_clip": 1.0,
+      "amp": true,
+      "amp_dtype": "bf16",
+      "compile": true,
+      "eval_interval": 500,
+      "save_interval": 1000,
+      "log_interval": 10,
+      "checkpoint_dir": "/vol/checkpoints",
+      "resume": "auto",
+      "seed": 42,
+      "use_wandb": false,
+      "wandb_project": "mini-slm"
+    }
+  }
+}

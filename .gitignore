@@ -14,3 +14,11 @@ wheels/
 /checkpoints
 training.md 
 ./training.md 
+
+# Secrets and generated outputs
+.env
+.env.*
+reports/
+*.pt
+./docs 
+docs/
